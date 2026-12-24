@@ -1,3 +1,4 @@
+import json
 from json.decoder import JSONDecodeError
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from requests.exceptions import RequestException
 from mozilla_django_oidc_db.constants import EndpointFieldNames
 from mozilla_django_oidc_db.forms import OIDC_MAPPING, OIDCProviderForm
 from mozilla_django_oidc_db.models import OIDCClient
+from tests.conftest import oidcconfig
 from tests.factories import UserFactory
 
 
@@ -184,3 +186,116 @@ def test_get_custom_options_schema(client: Client):
 
     assert response.status_code == 200
     assert b"custom-option-key" in response.content
+
+
+def _client_change_data(config: OIDCClient, **overrides) -> dict:
+    data = {
+        "enabled": "on" if config.enabled else "",
+        "oidc_provider": str(config.oidc_provider_id),
+        "oidc_rp_client_id": config.oidc_rp_client_id,
+        "oidc_rp_client_secret": config.oidc_rp_client_secret,
+        "oidc_rp_scopes_list": json.dumps(config.oidc_rp_scopes_list),
+        "oidc_rp_sign_algo": config.oidc_rp_sign_algo,
+        "oidc_rp_idp_sign_key": config.oidc_rp_idp_sign_key,
+        "options": '{"custom-option-key": "x"}',
+        "userinfo_claims_source": config.userinfo_claims_source,
+        "oidc_keycloak_idp_hint": config.oidc_keycloak_idp_hint,
+    }
+    data.update(overrides)
+    return data
+
+
+def _client_change_url(config: OIDCClient) -> str:
+    return reverse(
+        "admin:mozilla_django_oidc_db_oidcclient_change",
+        kwargs={"object_id": config.pk},
+    )
+
+
+@pytest.mark.django_db
+@oidcconfig
+@pytest.mark.parametrize("algorithm", ("RS255", "rs256", "hs256", "M1911"))
+def test_client_change_form_rejects_unsupported_sign_algorithm(
+    dummy_config: OIDCClient, client: Client, algorithm: str
+):
+    user = UserFactory.create(is_superuser=True, is_staff=True)
+    client.force_login(user)
+
+    response = client.post(
+        _client_change_url(dummy_config),
+        _client_change_data(dummy_config, oidc_rp_sign_algo=algorithm),
+    )
+
+    assert response.status_code == 200
+    errors = response.context["adminform"].form.errors
+    assert list(errors) == ["oidc_rp_sign_algo"]
+    assert "Unsupported OpenID sign algorithm" in errors["oidc_rp_sign_algo"][0]
+    dummy_config.refresh_from_db()
+    assert dummy_config.oidc_rp_sign_algo == "RS256"
+
+
+@pytest.mark.django_db
+@oidcconfig
+@pytest.mark.parametrize("algorithm", ("RS256", "ES384"))
+def test_client_change_form_requires_key_or_jwks_for_asymmetric_algorithm(
+    dummy_config: OIDCClient, client: Client, algorithm: str
+):
+    dummy_config.oidc_provider.oidc_op_jwks_endpoint = ""
+    dummy_config.oidc_provider.save()
+    user = UserFactory.create(is_superuser=True, is_staff=True)
+    client.force_login(user)
+
+    response = client.post(
+        _client_change_url(dummy_config),
+        _client_change_data(
+            dummy_config,
+            oidc_rp_sign_algo=algorithm,
+            oidc_rp_idp_sign_key="",
+        ),
+    )
+
+    assert response.status_code == 200
+    errors = response.context["adminform"].form.errors
+    assert list(errors) == ["oidc_rp_sign_algo"]
+    assert (
+        "requires Sign key or provider JWKS endpoint"
+        in (errors["oidc_rp_sign_algo"][0])
+    )
+
+    # With a sign key configured, the same algorithm is accepted.
+    response = client.post(
+        _client_change_url(dummy_config),
+        _client_change_data(
+            dummy_config,
+            oidc_rp_sign_algo=algorithm,
+            oidc_rp_idp_sign_key="-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----",
+        ),
+    )
+
+    assert response.status_code == 302
+    dummy_config.refresh_from_db()
+    assert dummy_config.oidc_rp_sign_algo == algorithm
+
+
+@pytest.mark.django_db
+@oidcconfig
+def test_client_change_form_accepts_hmac_algorithm_without_key_or_jwks(
+    dummy_config: OIDCClient, client: Client
+):
+    dummy_config.oidc_provider.oidc_op_jwks_endpoint = ""
+    dummy_config.oidc_provider.save()
+    user = UserFactory.create(is_superuser=True, is_staff=True)
+    client.force_login(user)
+
+    response = client.post(
+        _client_change_url(dummy_config),
+        _client_change_data(
+            dummy_config,
+            oidc_rp_sign_algo="HS256",
+            oidc_rp_idp_sign_key="",
+        ),
+    )
+
+    assert response.status_code == 302
+    dummy_config.refresh_from_db()
+    assert dummy_config.oidc_rp_sign_algo == "HS256"
